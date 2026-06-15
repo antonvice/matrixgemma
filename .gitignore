@@ -1,0 +1,16 @@
+# Local model weights and llama.cpp checkout are large/rebuildable.
+models/
+vendor/
+
+# Python/editor/runtime noise.
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.venv/
+venv/
+
+# Generated logs and captures.
+*.log
+captures/
+

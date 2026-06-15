@@ -1,0 +1,259 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 3f1be5ac5..625ea6eca 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3985,6 +3985,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             else { throw std::invalid_argument("--diffusion-gpu-sample-reduce must be auto|on|off"); }
+         }
+     ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
++    add_opt(common_arg(
++        {"--diffusion-matrix"},
++        string_format("entropy-bound: bias early denoising toward kana/Matrix glyph tokens (default: %s)",
++                      params.diffusion.matrix_mode ? "true" : "false"),
++        [](common_params & params) { params.diffusion.matrix_mode = true; }
++    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
++    add_opt(common_arg(
++        {"--diffusion-matrix-fraction"}, "F",
++        string_format("entropy-bound Matrix mode: schedule fraction to condition before fully releasing "
++                      "model logits (default: %.2f)", (double) params.diffusion.matrix_fraction),
++        [](common_params & params, const std::string & value) { params.diffusion.matrix_fraction = std::stof(value); }
++    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
++    add_opt(common_arg(
++        {"--diffusion-matrix-bias"}, "F",
++        string_format("entropy-bound Matrix mode: additive kana-token logit bias at the start (default: %.1f)",
++                      (double) params.diffusion.matrix_bias),
++        [](common_params & params, const std::string & value) { params.diffusion.matrix_bias = std::stof(value); }
++    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+     add_opt(common_arg(
+         { "-lr", "--learning-rate" }, "ALPHA",
+         string_format("adamw or sgd optimizer alpha (default: %.2g); note: sgd alpha recommended ~10x (no momentum)", (double) params.lr.lr0),
+diff --git a/common/common.h b/common/common.h
+index f54b0be66..607b8c5f7 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -405,6 +405,10 @@ struct common_params_diffusion {
+     int32_t eb_kv_cache      = 0;     // prefix KV cache: 0=auto (on for single-GPU canvas), 1=on, 2=off
+     int32_t eb_gpu_sampling  = 0;     // device-resident SC: 0=auto (on for single-GPU canvas), 1=on, 2=off
+     int32_t eb_gpu_sample_reduce = 0; // Stage-1 device argmax/entropy/sample reduction: 0=auto (on for single-GPU), 1=on, 2=off
++
++    bool    matrix_mode      = false; // bias early EB denoising toward kana/Matrix-looking glyph tokens
++    float   matrix_fraction  = 0.45f; // portion of denoising schedule affected by Matrix logit conditioning
++    float   matrix_bias      = 18.0f; // additive logit bias for Matrix glyph tokens while conditioning
+ };
+ 
+ // reasoning API response format (not to be confused as chat template's reasoning format)
+diff --git a/examples/diffusion/diffusion-cli.cpp b/examples/diffusion/diffusion-cli.cpp
+index 3d206357b..b8a867e55 100644
+--- a/examples/diffusion/diffusion-cli.cpp
++++ b/examples/diffusion/diffusion-cli.cpp
+@@ -333,6 +333,9 @@ int main(int argc, char ** argv) {
+         if (params.diffusion.eb_max_steps     >  0) { eb_params.max_denoising_steps  = params.diffusion.eb_max_steps; }
+         eb_params.seed                    = params.sampling.seed;
+         eb_params.visual_mode             = params.diffusion.visual_mode;
++        eb_params.matrix_mode             = params.diffusion.matrix_mode;
++        eb_params.matrix_fraction         = params.diffusion.matrix_fraction;
++        eb_params.matrix_bias             = params.diffusion.matrix_bias;
+         eb_params.step_callback           = diffusion_step_callback;
+         eb_params.step_callback_user_data = &cb_data;
+ 
+@@ -376,11 +379,17 @@ int main(int argc, char ** argv) {
+                 LOG_INF("diffusion_eb: gpu sample reduce off (%d GPUs; needs a single CUDA device)\n", gpu_devs);
+             }
+         }
++        if (eb_params.matrix_mode) {
++            eb_params.gpu_sampling      = false;
++            eb_params.gpu_sample_reduce = false;
++            LOG_INF("diffusion_eb: Matrix mode uses host logits so logit conditioning can be applied\n");
++        }
+ 
+-        LOG_INF("diffusion_eb: max_steps=%d t=[%.3f,%.3f] entropy_bound=%.4f stability=%d confidence=%.4f kv_cache=%s gpu_sampling=%s sample_reduce=%s\n",
++        LOG_INF("diffusion_eb: max_steps=%d t=[%.3f,%.3f] entropy_bound=%.4f stability=%d confidence=%.4f kv_cache=%s gpu_sampling=%s sample_reduce=%s matrix=%s\n",
+                 eb_params.max_denoising_steps, eb_params.t_min, eb_params.t_max, eb_params.entropy_bound,
+                 eb_params.stability_threshold, eb_params.confidence_threshold, eb_params.kv_cache ? "on" : "off",
+-                eb_params.gpu_sampling ? "on" : "off", eb_params.gpu_sample_reduce ? "on" : "off");
++                eb_params.gpu_sampling ? "on" : "off", eb_params.gpu_sample_reduce ? "on" : "off",
++                eb_params.matrix_mode ? "on" : "off");
+     }
+ 
+     // Trim a denoised canvas: cut at the first end-of-generation token, or (checkpoints often emit no stop
+diff --git a/examples/diffusion/diffusion.cpp b/examples/diffusion/diffusion.cpp
+index 8c377edf6..ac056924a 100644
+--- a/examples/diffusion/diffusion.cpp
++++ b/examples/diffusion/diffusion.cpp
+@@ -8,10 +8,122 @@
+ #include <cstring>
+ #include <numeric>
+ #include <random>
++#include <string>
+ #include <thread>
+ #include <utility>
+ #include <vector>
+ 
++static bool utf8_next_codepoint(const std::string & s, size_t & i, uint32_t & cp) {
++    if (i >= s.size()) {
++        return false;
++    }
++
++    const unsigned char c0 = (unsigned char) s[i++];
++    if (c0 < 0x80) {
++        cp = c0;
++        return true;
++    }
++    if ((c0 & 0xE0) == 0xC0 && i < s.size()) {
++        cp = ((uint32_t) (c0 & 0x1F) << 6) | ((uint32_t) ((unsigned char) s[i++] & 0x3F));
++        return true;
++    }
++    if ((c0 & 0xF0) == 0xE0 && i + 1 < s.size()) {
++        const unsigned char c1 = (unsigned char) s[i++];
++        const unsigned char c2 = (unsigned char) s[i++];
++        cp = ((uint32_t) (c0 & 0x0F) << 12) |
++             ((uint32_t) (c1 & 0x3F) << 6) |
++             ((uint32_t) (c2 & 0x3F));
++        return true;
++    }
++    if ((c0 & 0xF8) == 0xF0 && i + 2 < s.size()) {
++        const unsigned char c1 = (unsigned char) s[i++];
++        const unsigned char c2 = (unsigned char) s[i++];
++        const unsigned char c3 = (unsigned char) s[i++];
++        cp = ((uint32_t) (c0 & 0x07) << 18) |
++             ((uint32_t) (c1 & 0x3F) << 12) |
++             ((uint32_t) (c2 & 0x3F) << 6) |
++             ((uint32_t) (c3 & 0x3F));
++        return true;
++    }
++
++    cp = 0;
++    return true;
++}
++
++static bool is_matrix_codepoint(uint32_t cp) {
++    return (cp >= 0x3040 && cp <= 0x309F) || // Hiragana
++           (cp >= 0x30A0 && cp <= 0x30FF) || // Katakana
++           (cp >= 0xFF65 && cp <= 0xFF9F) || // Halfwidth Katakana
++           (cp >= '0' && cp <= '9') ||
++           cp == '+' || cp == '-' || cp == '*' || cp == '/' || cp == '=' ||
++           cp == '<' || cp == '>' || cp == '[' || cp == ']' || cp == '(' ||
++           cp == ')' || cp == '{' || cp == '}' || cp == '#' || cp == '$' ||
++           cp == '%' || cp == '&' || cp == ':' || cp == ';' || cp == '.';
++}
++
++static std::vector<int32_t> collect_matrix_tokens(const llama_vocab * vocab) {
++    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++    std::vector<int32_t> ids;
++    std::vector<char> piece(256);
++
++    for (int32_t token_id = 0; token_id < n_vocab; token_id++) {
++        const int n = llama_token_to_piece(vocab, token_id, piece.data(), (int32_t) piece.size(), 0, false);
++        if (n <= 0 || n >= (int) piece.size()) {
++            continue;
++        }
++
++        std::string s(piece.data(), piece.data() + n);
++        bool ok = true;
++        bool any = false;
++        for (size_t i = 0; i < s.size();) {
++            uint32_t cp = 0;
++            if (!utf8_next_codepoint(s, i, cp) || cp == 0 || !is_matrix_codepoint(cp)) {
++                ok = false;
++                break;
++            }
++            any = true;
++        }
++        if (ok && any) {
++            ids.push_back(token_id);
++        }
++    }
++
++    return ids;
++}
++
++static float smoothstep(float x) {
++    x = std::max(0.0f, std::min(1.0f, x));
++    return x * x * (3.0f - 2.0f * x);
++}
++
++static void apply_matrix_conditioning(float *                     logits,
++                                      int32_t                     C,
++                                      int32_t                     n_vocab,
++                                      int32_t                     logit_off,
++                                      int32_t                     step_idx,
++                                      int32_t                     total_steps,
++                                      float                       matrix_fraction,
++                                      float                       matrix_bias,
++                                      const std::vector<int32_t> & matrix_token_ids) {
++    if (!logits || matrix_token_ids.empty() || matrix_fraction <= 0.0f || matrix_bias <= 0.0f) {
++        return;
++    }
++
++    const float progress = (float) step_idx / (float) std::max(1, total_steps - 1);
++    const float alpha    = smoothstep(progress / std::max(1.0e-6f, matrix_fraction));
++    const float bias     = matrix_bias * (1.0f - alpha);
++    if (bias <= 1.0e-6f) {
++        return;
++    }
++
++    for (int32_t pos = 0; pos < C; pos++) {
++        float * row = logits + (size_t) (logit_off + pos) * n_vocab;
++        for (int32_t token_id : matrix_token_ids) {
++            row[token_id] += bias;
++        }
++    }
++}
++
+ static float calculate_confidence(const llama_token_data_array & cur_p,
+                                   diffusion_algorithm            algorithm,
+                                   std::mt19937 &                 rng) {
+@@ -467,10 +579,22 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
+     std::mt19937                           rng(params.seed);
+     std::uniform_real_distribution<float>  uni01(0.0f, 1.0f);
+     std::uniform_int_distribution<int32_t> vocab_dist(0, n_vocab - 1);
++    const std::vector<int32_t> matrix_token_ids = params.matrix_mode ?
++        collect_matrix_tokens(llama_model_get_vocab(model)) : std::vector<int32_t>();
++    std::uniform_int_distribution<int32_t> matrix_dist(
++        0, std::max(0, (int32_t) matrix_token_ids.size() - 1));
++    if (params.matrix_mode) {
++        LOG_INF("diffusion_eb: Matrix conditioning found %zu glyph tokens, fraction=%.3f bias=%.3f\n",
++                matrix_token_ids.size(), params.matrix_fraction, params.matrix_bias);
++        if (matrix_token_ids.empty()) {
++            LOG_WRN("diffusion_eb: Matrix conditioning disabled because no glyph tokens were found\n");
++        }
++    }
+ 
+     std::vector<llama_token> current_canvas(C);                    // working (renoised) canvas, fed to the forward
+     for (int32_t i = 0; i < C; i++) {
+-        current_canvas[i] = vocab_dist(rng);                      // random init (not mask)
++        current_canvas[i] = matrix_token_ids.empty() ?
++            vocab_dist(rng) : matrix_token_ids[matrix_dist(rng)]; // random init (not mask)
+     }
+ 
+     // previous step's raw logits, for self-cond (host upload path only; device SC keeps them on-device)
+@@ -565,7 +689,13 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
+         // pre-draw the step's randomness single-threaded so the output is seed-reproducible
+         for (int32_t pos = 0; pos < C; pos++) {
+             u[pos]       = uni01(rng);
+-            renoise[pos] = vocab_dist(rng);
++            renoise[pos] = matrix_token_ids.empty() ?
++                vocab_dist(rng) : matrix_token_ids[matrix_dist(rng)];
++        }
++
++        if (params.matrix_mode && want_logits) {
++            apply_matrix_conditioning(const_cast<float *>(logits), C, n_vocab, logit_off, step_idx, S,
++                                      params.matrix_fraction, params.matrix_bias, matrix_token_ids);
+         }
+ 
+         // per position: argmax, entropy of softmax(raw/t), and a multinomial sample; stash raw row for SC
+diff --git a/examples/diffusion/diffusion.h b/examples/diffusion/diffusion.h
+index a7f305e29..ffbf7e967 100644
+--- a/examples/diffusion/diffusion.h
++++ b/examples/diffusion/diffusion.h
+@@ -85,6 +85,10 @@ struct diffusion_eb_params {
+     diffusion_step_callback_t step_callback           = nullptr;
+     void *                    step_callback_user_data = nullptr;
+     bool                      visual_mode             = false;
++
++    bool    matrix_mode     = false;  // early-step kana/Matrix-glyph logit conditioning
++    float   matrix_fraction = 0.45f;  // release constraint over this fraction of denoising steps
++    float   matrix_bias     = 18.0f;  // additive Matrix-token bias at step 0
+ };
+ 
+ void diffusion_generate_entropy_bound(llama_context *             ctx,
